@@ -245,7 +245,7 @@ Settings has seven tabs: **Account**, **Hotkeys**, **Add-ons**, **Storage** (dis
 - **Taskbar and notifications:** the Mimicore button on the Windows taskbar shows the progress of downloads, training and renders. When a voice training or a long render (20 seconds or more) finishes while Mimicore is in the background, Windows shows a notification and the button flashes. Switch it off in Settings > General > **Notify me when long jobs finish**.
 - **Processing:** pick the graphics card. Any DirectX 12 card works: NVIDIA, AMD or Intel.
 - **Cloud training:** see which Google account is connected, or disconnect it.
-- **Your data:** open the data folder, and optionally **Send error reports** (off by default). **Performance diagnostics** (technical data only: timings, error counts and short redacted log lines, app and Windows versions, the graphics card name, power source and battery level, and the installation's random PC id; linked to your account while you are signed in) are on by default and can be switched off under Settings > Privacy & data. Audio, recordings, scripts, file and voice names are never included. Local testing ZIPs are separate.
+- **Your data:** open the data folder, and optionally **Send error reports** (off by default). **Performance diagnostics** (technical data only: timings, error counts and short redacted log lines, app and Windows versions, the graphics card name, power source and battery level, and the installation's random PC id; linked to your account while you are signed in) are always on; the switch under Settings > Privacy & data is shown but locked. Audio, recordings, scripts, file and voice names are never included. Local testing ZIPs are separate.
 
 ## 11. Use cases: step-by-step recipes
 
