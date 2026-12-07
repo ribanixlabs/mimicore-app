@@ -1,13 +1,15 @@
 """Mimicore RVC v2 trainer. Runs INSIDE the Training Pack's own Python (PyTorch CUDA + patched Applio); started by
 the Mimicore app (src-tauri/src/trainer.rs) with cwd = <pack>/applio.
 
-    python mimicore_train.py --name NAME --dataset DIR --runs DIR --out DIR --epochs 250 --batch 8 [--tools DIR] [--fresh]
+    python mimicore_train.py --name=NAME --dataset DIR --runs DIR --out DIR --epochs 250 --batch 8 [--tools DIR] [--fresh]
+                             [--owner "exact voice name"] [--no-gpu-cache]
 
 Steps (same as Mimicore's TrainJob): slice/clean audio -> ContentVec + RMVPE features -> train from the TITAN 48 kHz
 base model -> faiss index -> export voice.onnx / index.npy / meta.json into --out (Mimicore's RVC voice format).
 Progress for the app: lines starting with "@@" + JSON ({"step": n, "of": 5, "label": ...}, {"epoch": n}, {"done": dir}).
 Re-running with the same --name continues from the last checkpoint; --fresh deletes that run folder first and starts
-again from the base model (what a brand-new training of an existing name should pass).
+again from the base model (what a brand-new training of an existing name should pass). With --owner the run folder
+remembers which voice it belongs to, and a folder that belongs to another voice is never continued or deleted.
 Recordings that contain no clear speech (silence, noise, hum) are refused after slicing, before any GPU time is spent.
 """
 import argparse
@@ -59,7 +61,9 @@ def step(n):
     say(step=n, of=len(STEPS), label=STEPS[n - 1])
 
 
-OOM = ("out of memory", "bad allocation", "memory allocation failure", "cublas", "cudnn")
+# Real out-of-memory texts only. A bare "cudnn"/"cublas" also matched harmless warnings and unrelated cuDNN errors, and failed runs
+# that had finished (the check below comes before the exit code, because Applio exits 0 even when its worker died).
+OOM = ("out of memory", "bad allocation", "memory allocation failure", "cublas_status_alloc_failed", "cudnn_status_alloc_failed")
 # Disk full (errno 28 / WinError 112), not VRAM: Applio's trainer exits 0 anyway, so it would look like an early stop.
 DISK_FULL = ("no space left on device", "errno 28", "not enough space on the disk")
 
@@ -322,6 +326,8 @@ def normalize_slices(files):
 
 # The most feature rows Live searches per block (rvc.rs MAX_INDEX_ROWS). Applio's own index step collapses anything above 200,000 rows (about 33 minutes
 # of speech) into 10,000 k-means centers, so a long recording ended up with about 13 times fewer retrieval points than the engine can use.
+# Between the two limits Applio keeps every row, and the engine then halves them at load (it thins by a whole-number stride), so anything
+# above INDEX_MAX_ROWS is thinned here, evenly, to exactly that many.
 INDEX_MAX_ROWS = 131072
 APPLIO_KMEANS_ABOVE = 200000
 
@@ -333,7 +339,7 @@ def write_full_index(run_dir, name):
 
     feats = sorted((run_dir / "extracted").glob("*.npy"))
     total = sum(np.load(f, mmap_mode="r").shape[0] for f in feats)
-    if total <= APPLIO_KMEANS_ABOVE:
+    if total <= INDEX_MAX_ROWS:
         return 0
     import faiss
 
@@ -344,7 +350,8 @@ def write_full_index(run_dir, name):
     ix.add(big)
     with open(run_dir / f"{name}.index", "wb") as f:  # unicode-safe (faiss uses a narrow fopen)
         f.write(faiss.serialize_index(ix).tobytes())
-    print(f"index: {total} feature rows in the recordings, kept {big.shape[0]} evenly spaced (Applio would have reduced them to 10000 centers)", flush=True)
+    instead = "reduced them to 10000 centers" if total > APPLIO_KMEANS_ABOVE else "kept them all, and Live would then search only every other one"
+    print(f"index: {total} feature rows in the recordings, kept {big.shape[0]} evenly spaced (Applio would have {instead})", flush=True)
     return int(big.shape[0])
 
 
@@ -380,6 +387,28 @@ def best_checkpoint(run_dir, cps):
         return cps[-1]
 
 
+OWNER_FILE = "mimicore_owner.json"
+OTHER_OWNER = ("Another voice with a similar name has an unfinished training. Give this voice a different name, or "
+               "finish that training first.")
+
+
+def run_owner(run_dir):
+    """The exact voice name recorded in a run folder, or None when it has none (runs made before 3.0.0, or unreadable)."""
+    try:
+        name = json.loads((run_dir / OWNER_FILE).read_text(encoding="utf-8")).get("name")
+        return name if isinstance(name, str) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def run_finished(run_dir):
+    """True when the run in this folder completed (the owner file is kept then, marked finished)."""
+    try:
+        return json.loads((run_dir / OWNER_FILE).read_text(encoding="utf-8")).get("finished") is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
@@ -393,6 +422,9 @@ def main():
     ap.add_argument("--basis", choices=["titan", "rvcv2"], default="titan")  # base model to fine-tune from
     ap.add_argument("--bases-dir", default=str(Path.cwd() / "rvc" / "models" / "pretraineds" / "custom"))
     ap.add_argument("--tools", default=str(Path(sys.executable).resolve().parent.parent / "tools"))
+    # The exact voice name. Folder names are a reduced form of it (non-Latin names all become "voice"), so two voices can share one.
+    ap.add_argument("--owner", default="")
+    ap.add_argument("--no-gpu-cache", action="store_true")  # keep the dataset off the GPU (the cloud notebook's out-of-memory retries)
     a = ap.parse_args()
     if a.save_every <= 0:
         a.save_every = max(5, a.epochs // 20)
@@ -453,6 +485,12 @@ def main():
         g, d = TITAN / "G-f048k-TITAN-Medium.pth", TITAN / "D-f048k-TITAN-Medium.pth"
         if not (g.exists() and d.exists()):
             raise SystemExit("The base model files are missing from the Training Pack - reinstall it.")
+    owner = a.owner.strip()
+    if owner and run_dir.is_dir() and run_owner(run_dir) not in (None, owner):
+        if not run_finished(run_dir):
+            # Another voice's unfinished run: never deleted (--fresh) and never continued with this voice's recordings.
+            raise SystemExit(OTHER_OWNER)
+        a.fresh = True  # another voice's finished run: nothing to protect, and its checkpoints are never adopted
     if a.fresh and run_dir.exists() and run_dir != runs and runs in run_dir.parents:
         shutil.rmtree(run_dir, ignore_errors=True)
         if run_dir.exists():
@@ -468,6 +506,9 @@ def main():
         for f in [run_dir / "filelist.txt", *run_dir.glob("*.index")]:
             f.unlink(missing_ok=True)
     runs.mkdir(parents=True, exist_ok=True)
+    if owner:
+        run_dir.mkdir(exist_ok=True)
+        (run_dir / OWNER_FILE).write_text(json.dumps({"name": owner}, ensure_ascii=False), encoding="utf-8")
     cores = str(max(1, (os.cpu_count() or 4) // 2))
 
     step(1)
@@ -488,19 +529,15 @@ def main():
     run(["rvc/train/extract/extract.py", run_dir, "rmvpe", cores, "0", SR, "contentvec", "None", "2"])
     step(3)
     cache_gpu = False
+    # The batch is the caller's (the app's trainer.rs, the notebook's train()): it is never raised here. Raising it undid the notebook's
+    # halving after an out-of-memory failure, so every retry ran the same batch and failed the same way.
     batch_size = str(a.batch)
     try:
         import torch
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and not a.no_gpu_cache:
             vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             if vram_gb >= 6.0:
                 cache_gpu = True
-            # Tesla T4 (15-16 GB) / High-end GPU saturation:
-            if a.batch in (4, 8) and vram_gb >= 14.0:
-                batch_size = "16"
-                print(f"throughput optimizer: saturated {vram_gb:.1f} GB VRAM with batch size {batch_size}", flush=True)
-            elif a.batch == 4 and vram_gb >= 8.0:
-                batch_size = "8"
     except Exception:
         pass
     run(["rvc/train/train.py", a.name, a.save_every, a.epochs, g, d, "0", batch_size, SR, True, True, cache_gpu, False,
@@ -560,6 +597,9 @@ def main():
         f.unlink()
     for f in out.glob("*.index"):
         f.unlink()
+    # Finished: keep the owner (marked finished) so another voice with the same folder name never adopts these checkpoints.
+    if owner:
+        (run_dir / OWNER_FILE).write_text(json.dumps({"name": owner, "finished": True}, ensure_ascii=False), encoding="utf-8")
     say(done=str(out))
 
 
