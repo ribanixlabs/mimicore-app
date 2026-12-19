@@ -290,7 +290,11 @@ def prune_clutter_slices(files, min_snr_db=15.0):
 
 
 def normalize_slices(files):
-    """Normalize gain, remove DC offset, trim dead edge silence, and tame peak amplitudes across sliced audio chunks."""
+    """Normalize gain, remove DC offset, and tame peak amplitudes across sliced audio chunks.
+
+    The slices keep their length: pitch and content features are taken from Applio's 16 kHz copies (sliced_audios_16k), which this
+    does not touch, and are paired with these slices from the start. Trimming leading silence here (until round 7) shifted every
+    trimmed slice's features up to half a second behind its audio."""
     try:
         import numpy as np
     except Exception:
@@ -305,16 +309,6 @@ def normalize_slices(files):
             peak = float(np.max(np.abs(x)))
             if peak < 1e-4:
                 continue
-            # Trim trailing and leading dead silence (< -45 dBFS) with a 20ms safety margin
-            thresh = 0.0056  # -45 dBFS
-            margin = int(0.020 * sr)
-            active = np.where(np.abs(x) > thresh)[0]
-            if len(active) > 0:
-                start = max(0, active[0] - margin)
-                end = min(len(x), active[-1] + margin)
-                if end - start >= int(0.200 * sr):  # Only trim if resulting slice >= 200 ms
-                    x = x[start:end]
-                    peak = float(np.max(np.abs(x)))
             # Peak normalize to -1.0 dBFS (approx 0.89125) with up to +12 dB (4x) boost cap
             target_peak = 0.89125
             gain = min(target_peak / peak, 4.0)
@@ -388,8 +382,10 @@ def best_checkpoint(run_dir, cps):
 
 
 OWNER_FILE = "mimicore_owner.json"
-OTHER_OWNER = ("Another voice with a similar name has an unfinished training. Give this voice a different name, or "
-               "finish that training first.")
+# {} is the other voice's exact name (a locale pattern key, the same sentence as trainer.rs other_owner_message). It names that voice
+# because "use a different name" cannot help when names share an id: every name without Latin letters becomes "voice".
+OTHER_OWNER = ("The voice \u201c{}\u201d has an unfinished training that uses the same folder. Train that voice again to finish it "
+               "first, or add a few Latin letters (A\u2013Z) to this voice's name.")
 
 
 def run_owner(run_dir):
@@ -489,7 +485,7 @@ def main():
     if owner and run_dir.is_dir() and run_owner(run_dir) not in (None, owner):
         if not run_finished(run_dir):
             # Another voice's unfinished run: never deleted (--fresh) and never continued with this voice's recordings.
-            raise SystemExit(OTHER_OWNER)
+            raise SystemExit(OTHER_OWNER.format(run_owner(run_dir)))
         a.fresh = True  # another voice's finished run: nothing to protect, and its checkpoints are never adopted
     if a.fresh and run_dir.exists() and run_dir != runs and runs in run_dir.parents:
         shutil.rmtree(run_dir, ignore_errors=True)
