@@ -68,7 +68,68 @@ OOM = ("out of memory", "bad allocation", "memory allocation failure", "cublas_s
 DISK_FULL = ("no space left on device", "errno 28", "not enough space on the disk")
 
 
-def run(args):
+def is_valid_checkpoint(path):
+    """True when a PyTorch checkpoint zip file exists and its central directory is intact."""
+    import zipfile
+
+    try:
+        return path.is_file() and path.stat().st_size > 0 and zipfile.is_zipfile(path)
+    except Exception:
+        return False
+
+
+def _copy_atomic(src, dst):
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def backup_checkpoint_pair(run_dir):
+    """Keep one verified backup of G_2333333.pth and D_2333333.pth so a Stop mid-save never restarts from epoch 1."""
+    g = run_dir / "G_2333333.pth"
+    d = run_dir / "D_2333333.pth"
+    if not (is_valid_checkpoint(g) and is_valid_checkpoint(d)):
+        return False
+    bak = run_dir / "last_good"
+    bak.mkdir(parents=True, exist_ok=True)
+    _copy_atomic(g, bak / g.name)
+    _copy_atomic(d, bak / d.name)
+    meta = {
+        "G_2333333.pth": g.stat().st_size,
+        "D_2333333.pth": d.stat().st_size,
+    }
+    meta_tmp = bak / "pair.json.tmp"
+    meta_tmp.write_text(json.dumps(meta), encoding="utf-8")
+    os.replace(meta_tmp, bak / "pair.json")
+    return True
+
+
+def restore_checkpoint_pair(run_dir):
+    """If either G_2333333.pth or D_2333333.pth is missing or torn, restore the last verified pair if intact."""
+    g = run_dir / "G_2333333.pth"
+    d = run_dir / "D_2333333.pth"
+    if is_valid_checkpoint(g) and is_valid_checkpoint(d):
+        return False
+    bak = run_dir / "last_good"
+    bg, bd, meta_path = bak / g.name, bak / d.name, bak / "pair.json"
+    if not (is_valid_checkpoint(bg) and is_valid_checkpoint(bd)):
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if bg.stat().st_size != meta.get(g.name) or bd.stat().st_size != meta.get(d.name):
+            return False
+    except Exception:
+        return False
+    _copy_atomic(bg, g)
+    _copy_atomic(bd, d)
+    print("Restored the last complete checkpoint pair after an interrupted save.", flush=True)
+    return True
+
+
+def run(args, on_line=None):
     oom = disk_full = False
     env = dict(os.environ, MPLBACKEND="Agg")
     p = subprocess.Popen([sys.executable, *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -93,12 +154,16 @@ def run(args):
                 last_reported_epoch = ep
                 say(epoch=ep)
         print(line, flush=True)
+        if on_line is not None:
+            on_line(line)
     tail = buf.decode("utf-8", "replace").strip()  # a final line with no trailing newline still gets classified
     if tail and "it/s]" not in tail and "s/it]" not in tail:
         low = tail.lower()
         oom = oom or any(k in low for k in OOM)
         disk_full = disk_full or any(k in low for k in DISK_FULL)
         print(tail, flush=True)
+        if on_line is not None:
+            on_line(tail)
     p.wait()
     if disk_full:
         if os.name != "nt":
@@ -320,7 +385,7 @@ def normalize_slices(files):
 
 # The most feature rows Live searches per block (rvc.rs MAX_INDEX_ROWS). Applio's own index step collapses anything above 200,000 rows (about 33 minutes
 # of speech) into 10,000 k-means centers, so a long recording ended up with about 13 times fewer retrieval points than the engine can use.
-# Between the two limits Applio keeps every row, and the engine then halves them at load (it thins by a whole-number stride), so anything
+# Between the two limits Applio keeps every row, and the engine then thins them evenly at load to that many, so anything
 # above INDEX_MAX_ROWS is thinned here, evenly, to exactly that many.
 INDEX_MAX_ROWS = 131072
 APPLIO_KMEANS_ABOVE = 200000
@@ -344,7 +409,7 @@ def write_full_index(run_dir, name):
     ix.add(big)
     with open(run_dir / f"{name}.index", "wb") as f:  # unicode-safe (faiss uses a narrow fopen)
         f.write(faiss.serialize_index(ix).tobytes())
-    instead = "reduced them to 10000 centers" if total > APPLIO_KMEANS_ABOVE else "kept them all, and Live would then search only every other one"
+    instead = "reduced them to 10000 centers" if total > APPLIO_KMEANS_ABOVE else "kept them all, and Live would then thin them to the same number"
     print(f"index: {total} feature rows in the recordings, kept {big.shape[0]} evenly spaced (Applio would have {instead})", flush=True)
     return int(big.shape[0])
 
@@ -459,17 +524,29 @@ def main():
                 if not dst.exists():
                     url = RVC_V2[2].format(f)
                     part = dst.with_name(dst.name + ".part")
-                    h = hashlib.sha256()
-                    with urllib.request.urlopen(url) as r, open(part, "wb") as out:
-                        got, total = 0, int(r.headers.get("Content-Length") or size)
-                        while True:
-                            chunk = r.read(1 << 20)
-                            if not chunk:
-                                break
-                            got += len(chunk)
-                            out.write(chunk)
-                            h.update(chunk)
-                            print(f"@@ {{\"label\": \"Downloading {f}: {got / 1e6:.0f} of {total / 1e6:.0f} MB\"}}", flush=True)
+                    last_err = None
+                    for attempt in range(3):
+                        h = hashlib.sha256()
+                        try:
+                            with urllib.request.urlopen(url, timeout=60) as r, open(part, "wb") as out:
+                                got, total = 0, int(r.headers.get("Content-Length") or size)
+                                while True:
+                                    chunk = r.read(1 << 20)
+                                    if not chunk:
+                                        break
+                                    got += len(chunk)
+                                    out.write(chunk)
+                                    h.update(chunk)
+                                    print(f"@@ {{\"label\": \"Downloading {f}: {got / 1e6:.0f} of {total / 1e6:.0f} MB\"}}", flush=True)
+                            last_err = None
+                            break
+                        except OSError as e:
+                            last_err = e
+                            part.unlink(missing_ok=True)
+                            if attempt < 2:
+                                print(f"Download of {f} interrupted ({e}); retrying...", flush=True)
+                    if last_err is not None:
+                        raise SystemExit(f"Download of {f} failed ({last_err}); try again.")
                     if part.stat().st_size != size:
                         part.unlink()
                         raise SystemExit(f"Download of {f} is incomplete; try again.")
@@ -494,6 +571,12 @@ def main():
                              "programs and try again.")
         print("Starting fresh: the earlier run of this name was cleared.", flush=True)
     if run_dir.exists():
+        restored = restore_checkpoint_pair(run_dir)
+        if not restored and not (run_dir / "last_good" / "pair.json").exists():
+            try:
+                backup_checkpoint_pair(run_dir)
+            except Exception as exc:
+                print(f"Could not back up existing checkpoint pair: {exc}", flush=True)
         if any(run_dir.glob("G_*.pth")) or any(run_dir.glob("*_*e_*s.pth")):
             print("Continuing the earlier run of this name (pass --fresh to start over).", flush=True)
         # Continuing: keep learned weights (G_/D_, checkpoints) but rebuild everything derived from the recordings.
@@ -536,8 +619,15 @@ def main():
                 cache_gpu = True
     except Exception:
         pass
+    def _maybe_backup(line):
+        if "Saved model" in line and "D_2333333.pth" in line:
+            try:
+                backup_checkpoint_pair(run_dir)
+            except Exception as e:
+                print(f"checkpoint backup skipped: {e}", flush=True)
+
     run(["rvc/train/train.py", a.name, a.save_every, a.epochs, g, d, "0", batch_size, SR, True, True, cache_gpu, False,
-         "HiFi-GAN", False])
+         "HiFi-GAN", False], on_line=_maybe_backup)
     cps = checkpoints(run_dir, a.name)
     if not cps or cps[-1][0] < a.epochs - a.save_every:  # Applio exits 0 even when its worker died; tolerate save_every not dividing epochs
         last = cps[-1][0] if cps else 0
@@ -550,6 +640,7 @@ def main():
         print(f"full index skipped: {e}", flush=True)
     run(["rvc/train/process/extract_index.py", run_dir, "Auto"])
     step(5)
+    shutil.rmtree(run_dir / "last_good", ignore_errors=True)
     out = Path(a.out).resolve()
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
